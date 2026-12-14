@@ -18,7 +18,8 @@ from frequencies import Compute_frequencies
 
 
 def run(args):
-    p.CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cache = p.tem_cache_dir(args)
+    cache.mkdir(parents=True, exist_ok=True)
 
     global RUN_START
     RUN_START = time.perf_counter()
@@ -41,72 +42,101 @@ def run(args):
 
     # Solution arrays
     shape = (len(k_vec), len(AT_vec))
-    solution_vec = np.zeros(shape, dtype=complex)
-    phase_vec = np.zeros(shape)
+    solution_vec = np.full(shape, np.nan + 1j*np.nan, dtype=complex)
+    phase_vec = np.full(shape, np.nan)
+    active = np.ones(len(AT_vec), dtype=bool)
 
     # Initial guess
     omega_R = np.linspace(0., 5., 100)
     omega_I = np.linspace(0.1, 5., 100)
     guess = Find_Omega_guess(args, freq, AT_vec[0],omega_R, omega_I,K_d_mean, f_t, k_vec[0], 0.) / K_d_mean
 
-    # Main scan
+
+
     for i, k in enumerate(k_vec):
+
         D = D_values[i]
         C = it.C_func(args, k)
-        
+
         for j, AT in enumerate(AT_vec):
+
+            # Stop continuation in k for this temperature gradient
+            if not active[j]:
+                continue
+
             # First point: continuation from D = 0
-            
             if i == 0 and j == 0:
-                root = Find_root_general(args, freq, AT, guess,C, 0., k, 0., 0.)
+                root = Find_root_general(args, freq, AT, guess, C, 0., k, 0., 0.)
                 report_root(args, i, j, root, 0.)
-                
+
                 if D > 0.:
-                    steps = np.linspace(0., D,int(np.ceil(D / p.D_CONTINUATION_STEP)) + 1)[1:]
+                    steps = np.linspace(0., D, int(np.ceil(D/p.D_CONTINUATION_STEP)) + 1)[1:]
 
                     for D_step in steps:
-                        root = Find_root_general(args, freq, AT, root,C, 0., k, D_step, D_step)
+                        root = Find_root_general(args, freq, AT, root, C, 0., k, D_step, D_step)
                         report_root(args, i, j, root, D_step)
 
             # Continuation in k
             elif j == 0:
-                root = Find_root_general(args, freq, AT,solution_vec[i-1, 0],C, 0., k, D, D)
+                root = Find_root_general(args, freq, AT, solution_vec[i-1, 0], C, 0., k, D, D)
 
             # Continuation in temperature gradient
             else:
-                if solution_vec[i, j-1].imag <= p.gamma_min:
-                    continue
+                if np.isfinite(solution_vec[i, j-1]) and solution_vec[i, j-1].imag >= p.gamma_min:
+                    initial_guess = solution_vec[i, j-1]
+                elif i > 0 and np.isfinite(solution_vec[i-1, j]):
+                    initial_guess = solution_vec[i-1, j]
+                else:
+                    initial_guess = guess
 
-                root = Find_root_general(args, freq, AT,solution_vec[i, j-1],C, 0., k, D, D)
+                root = Find_root_general(args, freq, AT, initial_guess, C, 0., k, D, D)
 
             # Store solution
             solution_vec[i, j] = root
-            response = 1j * k * dispersion_relation_elec(root, args, freq, AT, C, 0., k, D, D)
-            phase_vec[i, j] = (response.real / abs(response)if abs(response) else np.nan)
-            report_root(args, i, j, root, D)
+
+            if np.isfinite(root):
+                response = 1j*k*dispersion_relation_elec(root, args, freq, AT, C, 0., k, D, D)
+                phase_vec[i, j] = response.real/abs(response) if abs(response) else np.nan
+                report_root(args, i, j, root, D)
+
+            # Stop continuation for this temperature gradient
+            if not np.isfinite(root) or root.imag < p.gamma_min:
+                active[j] = False
+                print(f"Stopping k scan: AT = {AT:.4f}, k = {k:.4f}, gamma = {root.imag:.4f}")
 
         # Save results for each k
-        np.save(p.CACHE_DIR / f'gamma_{args.output_prefix}_k_{k}.npy', solution_vec[i, :].imag)
-        np.save(p.CACHE_DIR / f'omegar_{args.output_prefix}_k_{k}.npy', solution_vec[i, :].real)
-        np.save(p.CACHE_DIR / f'phase_{args.output_prefix}_k_{k}.npy', phase_vec[i, :])
+        np.save(cache / f'gamma_{args.output_prefix}_k_{k}.npy', solution_vec[i, :].imag)
+        np.save(cache / f'omegar_{args.output_prefix}_k_{k}.npy', solution_vec[i, :].real)
+        np.save(cache / f'phase_{args.output_prefix}_k_{k}.npy', phase_vec[i, :])
+
+        # Stop when all temperature gradients are inactive
+        if not np.any(active):
+            break
 
     # Complete results
     gamma = solution_vec.imag
     omega_r = solution_vec.real
-    np.save(p.CACHE_DIR / f'gamma_{args.output_prefix}.npy', gamma)
-    np.save(p.CACHE_DIR / f'omegar_{args.output_prefix}.npy', omega_r)
-    np.save(p.CACHE_DIR / f'phase_{args.output_prefix}.npy', phase_vec)
-    
+
+    np.save(cache / f'gamma_{args.output_prefix}.npy', gamma)
+    np.save(cache / f'omegar_{args.output_prefix}.npy', omega_r)
+    np.save(cache / f'phase_{args.output_prefix}.npy', phase_vec)
+    np.savez(cache / f'scan_{args.output_prefix}.npz', k_vec=k_vec, A_T_vec=AT_vec)
 
     # Pd diagnostics
-    points = (np.ndindex(shape) if p.PD_POINTS == 'all' else p.PD_POINTS)
-    for i, j in points:
-        root = solution_vec[i, j]
-        
-        if not np.isfinite(root) or root.imag <= 0.:
+    for i, k in enumerate(k_vec):
+
+        if not p.pd_k_selected(k):
             continue
-        compute_pd(args, freq, root,AT_vec[j], k_vec[i],D_values[i], 0.,
-                   Path(p.PD_OUTPUT)/ f'delta_{g.delta_s:+.3f}_k{i:02d}_AT{j:02d}')
+
+        for j, AT in enumerate(AT_vec):
+
+            root = solution_vec[i, j]
+
+            if not np.isfinite(root) or root.imag <= 0.:
+                continue
+
+            output = p.pd_dir(args) / f"ky={k:.12g}" / f"AT={AT:.12g}"
+            compute_pd(args, freq, root, AT, k, D_values[i], 0, output)
 
 
 
